@@ -1,0 +1,8 @@
+[package]
+name = "template-check"
+version = "0.1.0"
+edition = "2021"
+description = "Offline diagnostic and conformance vectors for Bitcoin mining software tests"
+license = "MIT"
+
+[dependencies]
