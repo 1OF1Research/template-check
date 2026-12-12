@@ -144,6 +144,8 @@ pub const HEADER_OFFSETS: [(&str, usize, usize); 6] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub raw: [u8; 80],
+    /// Version bits as serialized. Bitcoin Core's nVersion is signed;
+    /// see `version_signed`.
     pub version: u32,
     /// Bytes as serialized (internal order, the reverse of display hex).
     pub previous_internal: [u8; 32],
@@ -185,6 +187,7 @@ pub fn reversed(bytes: &[u8; 32]) -> [u8; 32] {
 }
 
 impl Header {
+    pub fn version_signed(&self) -> i32 { self.version as i32 }
     /// Double SHA-256 digest bytes (internal order).
     pub fn hash_internal(&self) -> [u8; 32] {
         double_sha256(&self.raw)
@@ -406,6 +409,66 @@ pub fn parse_32(bytes: &[u8], what: &str) -> Result<[u8; 32], CheckError> {
     let mut out = [0u8; 32];
     out.copy_from_slice(bytes);
     Ok(out)
+}
+
+/// BIP141 witness root from every transaction's internal-order wtxid, in
+/// block order. The coinbase leaf is 32 zero bytes by definition, whatever
+/// value the caller supplied for it, because the commitment lives inside
+/// that transaction. A transaction with no witness-program input has
+/// wtxid equal to its txid (BIP141). Display-order ids are the caller's to
+/// reverse first; this function cannot tell the two orders apart.
+pub fn witness_root(wtxids_internal: &[[u8; 32]]) -> Result<[u8; 32], CheckError> {
+    if wtxids_internal.is_empty() {
+        return err("witness root needs at least the coinbase transaction");
+    }
+    let mut leaves = wtxids_internal.to_vec();
+    leaves[0] = [0u8; 32];
+    merkle_root(&leaves)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessReport {
+    pub commitment: Commitment,
+    pub witness_root_internal: [u8; 32],
+    pub value_matches: bool,
+    pub transactions: usize,
+}
+
+/// BIP141 commitment-value check from supplied bytes: highest matching
+/// coinbase output, coinbase-zeroed witness root, reserved value. Not the
+/// whole BIP141 rule: it does not see the coinbase witness stack (see
+/// `check_witness_commitment_with_stack`), whether witness data made a
+/// commitment required (it is optional when no transaction has witness
+/// data, so absence alone is not invalidity), whether the ids are a real
+/// block's, or block validity.
+pub fn check_witness_commitment(
+    coinbase_output_scripts: &[Vec<u8>],
+    reserved: &[u8; 32],
+    wtxids_internal: &[[u8; 32]],
+) -> Result<WitnessReport, CheckError> {
+    let commitment = find_commitment(coinbase_output_scripts)
+        .ok_or_else(|| CheckError("no output script has the BIP141 commitment shape".into()))?;
+    let root = witness_root(wtxids_internal)?;
+    Ok(WitnessReport {
+        value_matches: commitment_value_matches(&root, reserved, &commitment.value),
+        commitment,
+        witness_root_internal: root,
+        transactions: wtxids_internal.len(),
+    })
+}
+
+/// As `check_witness_commitment`, but the coinbase input witness itself is
+/// supplied and must be exactly one 32-byte item before any value verdict.
+pub fn check_witness_commitment_with_stack(
+    coinbase_output_scripts: &[Vec<u8>],
+    coinbase_witness_items: &[Vec<u8>],
+    wtxids_internal: &[[u8; 32]],
+) -> Result<WitnessReport, CheckError> {
+    if !reserved_witness_ok(coinbase_witness_items) {
+        return err("coinbase witness must consist of a single 32-byte reserved value");
+    }
+    let reserved = parse_32(&coinbase_witness_items[0], "reserved value")?;
+    check_witness_commitment(coinbase_output_scripts, &reserved, wtxids_internal)
 }
 
 /// Lines this tool prints rather than guessing.

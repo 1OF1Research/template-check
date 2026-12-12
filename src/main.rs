@@ -39,6 +39,7 @@ fn usage() -> ExitCode {
          template-check bip34 <height> <coinbase-scriptsig-hex>\n  \
          template-check commitment <output-script-hex> [more output scripts...]\n  \
          template-check merkle <internal-order-leaf-hex> [more leaves...]\n  \
+         template-check witness <reserved-hex> <coinbase-output-script-hex> [more scripts...] -- <internal-order-wtxid-hex> [more wtxids in block order...]\n  \
          template-check vectors\n\
          exit codes: 0 check passes, 1 check fails or input is malformed, 2 usage"
     );
@@ -54,7 +55,7 @@ fn print_header(header: &Header) {
     for (name, offset, len) in HEADER_OFFSETS {
         println!("offset {offset:>2}..{:<2} {name}", offset + len);
     }
-    println!("version: {:#010x} ({})", header.version, header.version);
+    println!("version: {:#010x} (signed {})", header.version, header.version_signed());
     println!(
         "previous block hash (display): {}",
         encode_hex(&reversed(&header.previous_internal))
@@ -178,6 +179,36 @@ fn cmd_merkle(hexes: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_witness(args: &[String]) -> ExitCode {
+    let Some(sep) = args.iter().position(|a| a == "--") else { return usage() };
+    if sep < 2 || sep + 1 >= args.len() { return usage(); }
+    let reserved = match decode_hex(&args[0]).and_then(|b| parse_32(&b, "reserved value")) {
+        Ok(v) => v, Err(e) => return fail(e),
+    };
+    let mut scripts = Vec::new();
+    for hex in &args[1..sep] {
+        match decode_hex(hex) { Ok(b) => scripts.push(b), Err(e) => return fail(e) }
+    }
+    let mut wtxids = Vec::new();
+    for hex in &args[sep + 1..] {
+        match decode_hex(hex).and_then(|b| parse_32(&b, "wtxid")) {
+            Ok(v) => wtxids.push(v), Err(e) => return fail(e),
+        }
+    }
+    match check_witness_commitment(&scripts, &reserved, &wtxids) {
+        Ok(r) => {
+            println!("transactions: {}", r.transactions);
+            println!("coinbase leaf: 32 zero bytes (BIP141), supplied coinbase wtxid not used");
+            println!("output index used (highest match): {}", r.commitment.output_index);
+            println!("witness root (internal): {}", encode_hex(&r.witness_root_internal));
+            println!("limit: ids must be internal order and complete (a non-witness transaction's wtxid is its txid); bytes alone cannot prove either, the coinbase witness stack and whether a commitment was required were not supplied, and a root never proves a leaf list is unique");
+            if r.value_matches { println!("witness commitment value: pass"); ExitCode::SUCCESS }
+            else { println!("witness commitment value: fail"); ExitCode::from(1) }
+        }
+        Err(e) => fail(e),
+    }
+}
+
 fn cmd_vectors() -> ExitCode {
     let mut all = true;
     let mut line = |name: &str, ok: bool, detail: String| {
@@ -242,6 +273,7 @@ fn main() -> ExitCode {
         Some("bip34") if args.len() == 3 => cmd_bip34(&args[1], &args[2]),
         Some("commitment") if args.len() >= 2 => cmd_commitment(&args[1..]),
         Some("merkle") if args.len() >= 2 => cmd_merkle(&args[1..]),
+        Some("witness") if args.len() >= 5 => cmd_witness(&args[1..]),
         Some("vectors") if args.len() == 1 => cmd_vectors(),
         _ => usage(),
     };
